@@ -1,0 +1,323 @@
+(() => {
+  const $ = (sel) => document.querySelector(sel);
+
+  const app = $("#app");
+  const sidebar = $("#sidebar");
+  const chatList = $("#chatList");
+  const messagesEl = $("#messages");
+  const emptyState = $("#emptyState");
+  const composer = $("#composer");
+  const input = $("#input");
+  const sendBtn = $("#sendBtn");
+  const newChatBtn = $("#newChatBtn");
+  const topbarTitle = $("#topbarTitle");
+  const topbarGlow = $("#topbarGlow");
+  const menuToggle = $("#menuToggle");
+  const statusDot = $("#statusDot");
+  const statusText = $("#statusText");
+  const suggestions = $("#suggestions");
+
+  const STORAGE_KEY = "adi_ai_chats_v1";
+
+  /** @type {{id:string, title:string, messages:{role:string,content:string}[]}[]} */
+  let chats = loadChats();
+  let activeChatId = chats[0]?.id || null;
+  let isStreaming = false;
+
+  function loadChats() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function saveChats() {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(chats));
+  }
+
+  function uid() {
+    return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+  }
+
+  function getActiveChat() {
+    return chats.find((c) => c.id === activeChatId) || null;
+  }
+
+  function createChat() {
+    const chat = { id: uid(), title: "New chat", messages: [] };
+    chats.unshift(chat);
+    activeChatId = chat.id;
+    saveChats();
+    renderChatList();
+    renderMessages();
+  }
+
+  function deleteChat(id, evt) {
+    evt.stopPropagation();
+    chats = chats.filter((c) => c.id !== id);
+    if (activeChatId === id) {
+      activeChatId = chats[0]?.id || null;
+    }
+    saveChats();
+    renderChatList();
+    renderMessages();
+  }
+
+  function selectChat(id) {
+    activeChatId = id;
+    renderChatList();
+    renderMessages();
+  }
+
+  function renderChatList() {
+    chatList.innerHTML = "";
+    for (const chat of chats) {
+      const item = document.createElement("div");
+      item.className = "chat-item" + (chat.id === activeChatId ? " active" : "");
+      item.tabIndex = 0;
+      item.innerHTML = `
+        <span class="chat-item-title"></span>
+        <button class="chat-item-delete" aria-label="Delete chat">✕</button>
+      `;
+      item.querySelector(".chat-item-title").textContent = chat.title || "New chat";
+      item.addEventListener("click", () => selectChat(chat.id));
+      item.querySelector(".chat-item-delete").addEventListener("click", (e) => deleteChat(chat.id, e));
+      chatList.appendChild(item);
+    }
+  }
+
+  // Minimal, safe markdown-ish rendering: escapes HTML first, then adds code blocks/inline code/bold/links
+  function renderMarkdown(text) {
+    const escape = (s) =>
+      s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+    let escaped = escape(text);
+
+    // fenced code blocks
+    escaped = escaped.replace(/```([\s\S]*?)```/g, (_, code) => {
+      return `<pre><code>${code.trim()}</code></pre>`;
+    });
+    // inline code
+    escaped = escaped.replace(/`([^`]+)`/g, "<code>$1</code>");
+    // bold
+    escaped = escaped.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    // paragraphs
+    const paragraphs = escaped.split(/\n{2,}/).map((p) => `<p>${p.replace(/\n/g, "<br>")}</p>`);
+    return paragraphs.join("");
+  }
+
+  function renderMessages() {
+    const chat = getActiveChat();
+    messagesEl.innerHTML = "";
+
+    if (!chat || chat.messages.length === 0) {
+      messagesEl.appendChild(emptyState);
+      topbarTitle.textContent = "New chat";
+      return;
+    }
+
+    topbarTitle.textContent = chat.title || "New chat";
+
+    for (const msg of chat.messages) {
+      messagesEl.appendChild(buildMessageRow(msg.role, msg.content));
+    }
+    scrollToBottom();
+  }
+
+  function buildMessageRow(role, content, streaming = false) {
+    const row = document.createElement("div");
+    row.className = "msg-row";
+
+    const avatar = document.createElement("div");
+    avatar.className = "avatar " + (role === "user" ? "user" : "assistant");
+    avatar.textContent = role === "user" ? "Y" : "A";
+
+    const body = document.createElement("div");
+    body.className = "msg-body";
+
+    const roleLabel = document.createElement("div");
+    roleLabel.className = "msg-role";
+    roleLabel.textContent = role === "user" ? "You" : "ADI";
+
+    const textEl = document.createElement("div");
+    textEl.className = "msg-text";
+    textEl.innerHTML = renderMarkdown(content || "");
+    if (streaming) textEl.dataset.streaming = "true";
+
+    body.appendChild(roleLabel);
+    body.appendChild(textEl);
+    row.appendChild(avatar);
+    row.appendChild(body);
+    return row;
+  }
+
+  function scrollToBottom() {
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  function autoResize() {
+    input.style.height = "auto";
+    input.style.height = Math.min(input.scrollHeight, 200) + "px";
+  }
+  input.addEventListener("input", autoResize);
+
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      composer.requestSubmit();
+    }
+  });
+
+  suggestions.addEventListener("click", (e) => {
+    const chip = e.target.closest(".suggestion-chip");
+    if (!chip) return;
+    input.value = chip.textContent;
+    autoResize();
+    composer.requestSubmit();
+  });
+
+  newChatBtn.addEventListener("click", createChat);
+
+  menuToggle.addEventListener("click", () => {
+    app.classList.toggle("sidebar-open");
+    app.classList.toggle("sidebar-collapsed");
+  });
+
+  async function checkStatus() {
+    try {
+      const res = await fetch("/api/status");
+      const data = await res.json();
+      if (data.keyConfigured) {
+        statusDot.className = "dot online";
+        statusText.textContent = "Connected";
+      } else {
+        statusDot.className = "dot offline";
+        statusText.textContent = "No API key set";
+      }
+    } catch {
+      statusDot.className = "dot offline";
+      statusText.textContent = "Server unreachable";
+    }
+  }
+
+  composer.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const text = input.value.trim();
+    if (!text || isStreaming) return;
+
+    if (!getActiveChat()) createChat();
+    const chat = getActiveChat();
+
+    if (chat.messages.length === 0) {
+      chat.title = text.slice(0, 40) + (text.length > 40 ? "…" : "");
+    }
+
+    chat.messages.push({ role: "user", content: text });
+    saveChats();
+    renderChatList();
+    renderMessages();
+
+    input.value = "";
+    autoResize();
+
+    await streamAssistantReply(chat);
+  });
+
+  async function streamAssistantReply(chat) {
+    isStreaming = true;
+    sendBtn.disabled = true;
+    topbarGlow.classList.add("active");
+
+    // placeholder assistant row with thinking dots
+    const row = buildMessageRow("assistant", "");
+    const textEl = row.querySelector(".msg-text");
+    textEl.innerHTML = `<div class="thinking-dots"><span></span><span></span><span></span></div>`;
+    messagesEl.appendChild(row);
+    scrollToBottom();
+
+    let fullText = "";
+    let firstToken = true;
+
+    try {
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          messages: chat.messages.map((m) => ({ role: m.role, content: m.content })),
+        }),
+      });
+
+      if (!res.ok || !res.body) {
+        const errJson = await res.json().catch(() => ({}));
+        throw new Error(errJson.error || `Request failed (${res.status})`);
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const events = buffer.split("\n\n");
+        buffer = events.pop(); // keep incomplete tail
+
+        for (const evt of events) {
+          const lines = evt.split("\n");
+          let eventType = "message";
+          let dataStr = "";
+          for (const line of lines) {
+            if (line.startsWith("event:")) eventType = line.slice(6).trim();
+            if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+          }
+          if (!dataStr) continue;
+
+          if (eventType === "error") {
+            let parsed;
+            try { parsed = JSON.parse(dataStr); } catch { parsed = { error: dataStr }; }
+            throw new Error(parsed.error || "Stream error");
+          }
+
+          let payload;
+          try { payload = JSON.parse(dataStr); } catch { continue; }
+
+          if (payload.type === "content_block_delta" && payload.delta?.type === "text_delta") {
+            if (firstToken) {
+              textEl.innerHTML = "";
+              firstToken = false;
+            }
+            fullText += payload.delta.text;
+            textEl.innerHTML = renderMarkdown(fullText) + `<span class="cursor-blink"></span>`;
+            scrollToBottom();
+          }
+        }
+      }
+
+      textEl.innerHTML = renderMarkdown(fullText);
+      chat.messages.push({ role: "assistant", content: fullText });
+      saveChats();
+      renderChatList();
+    } catch (err) {
+      textEl.innerHTML = `<span style="color:var(--danger)">⚠ ${escapeHtml(err.message || "Something went wrong.")}</span>`;
+    } finally {
+      isStreaming = false;
+      sendBtn.disabled = false;
+      topbarGlow.classList.remove("active");
+      scrollToBottom();
+    }
+  }
+
+  function escapeHtml(s) {
+    return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
+
+  // init
+  renderChatList();
+  renderMessages();
+  checkStatus();
+  autoResize();
+})();
